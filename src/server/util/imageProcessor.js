@@ -17,6 +17,14 @@ export const processAndSaveImage = async (file, folder = 'gallery') => {
     const image = sharp(file.buffer, { limitInputPixels: 40000000 })
     const metadata = await image.metadata()
     if (!metadata.width || !metadata.height) throw new Error('Invalid image')
+    if (folder === 'gallery') {
+      const extension = {
+        'image/jpeg': '.jpg',
+        'image/png': '.png',
+        'image/webp': '.webp'
+      }[file.mimetype.toLowerCase()]
+      return writeUpload(`${folder}/${uuid()}${extension}`, file.buffer)
+    }
     const resize = metadata.width > 360 || metadata.height > 360 ? { width: 360, height: 360, fit: 'cover', position: 'center' } : {}
     processed = await image.resize(resize).webp({ quality: 80 }).toBuffer()
   } catch { throw TryError('Invalid image file', 400) }

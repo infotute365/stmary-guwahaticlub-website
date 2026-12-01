@@ -15,6 +15,71 @@ import {
   getImageUrl
 } from '../../services/api.js'
 
+const GALLERY_IMAGE_MAX_SIZE = 5 * 1024 * 1024
+const GALLERY_IMAGE_FORMATS = {
+  'image/jpeg': { extension: 'jpg', mimeType: 'image/jpeg' },
+  'image/png': { extension: 'png', mimeType: 'image/png' },
+  'image/webp': { extension: 'webp', mimeType: 'image/webp' }
+}
+
+const prepareGalleryImage = async (file) => {
+  if (file.size <= GALLERY_IMAGE_MAX_SIZE) return file
+
+  const sourceFormat = GALLERY_IMAGE_FORMATS[file.type]
+  if (!sourceFormat) {
+    throw new Error('Only JPEG, PNG, or WebP images can be compressed.')
+  }
+
+  let bitmap
+  try {
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' })
+    if (!bitmap.width || !bitmap.height) throw new Error('Invalid image dimensions')
+
+    const canvas = document.createElement('canvas')
+    let scale = 1
+    let quality = 0.9
+
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      const width = Math.max(1, Math.round(bitmap.width * scale))
+      const height = Math.max(1, Math.round(bitmap.height * scale))
+      canvas.width = width
+      canvas.height = height
+
+      const context = canvas.getContext('2d')
+      if (!context) throw new Error('Image processing is unavailable')
+      context.drawImage(bitmap, 0, 0, width, height)
+
+      const blob = await new Promise((resolve, reject) => {
+        canvas.toBlob(
+          result => result ? resolve(result) : reject(new Error('Image encoding failed')),
+          sourceFormat.mimeType,
+          sourceFormat.mimeType === 'image/png' ? undefined : quality
+        )
+      })
+      const outputFormat = Object.values(GALLERY_IMAGE_FORMATS).find(format => format.mimeType === blob.type)
+      if (!outputFormat) throw new Error('Unsupported compressed image format')
+
+      if (blob.size <= GALLERY_IMAGE_MAX_SIZE) {
+        const baseName = file.name.replace(/\.[^.]+$/, '') || 'image'
+        return new File([blob], `${baseName}.${outputFormat.extension}`, {
+          type: outputFormat.mimeType,
+          lastModified: file.lastModified
+        })
+      }
+
+      scale *= Math.max(0.5, Math.min(0.9, Math.sqrt(GALLERY_IMAGE_MAX_SIZE / blob.size) * 0.9))
+      quality = Math.max(0.45, quality - 0.1)
+    }
+
+    throw new Error('Could not compress the image to 5 MiB or less.')
+  } catch (error) {
+    if (error?.message === 'Could not compress the image to 5 MiB or less.') throw error
+    throw new Error('Unable to decode or compress this image. Please use a valid JPEG, PNG, or WebP image.')
+  } finally {
+    bitmap?.close()
+  }
+}
+
 const Gallery = () => {
   const [events, setEvents] = useState([])
   const [loading, setLoading] = useState(true)
@@ -107,7 +172,11 @@ const Gallery = () => {
       // Upload images to server
       const uploadedPaths = []
       for (const file of uploadFiles) {
-        const result = await uploadImage(file, 'gallery')
+        const preparedFile = await prepareGalleryImage(file)
+        if (preparedFile.size > GALLERY_IMAGE_MAX_SIZE) {
+          throw new Error('Image compression did not reduce the file to 5 MiB or less.')
+        }
+        const result = await uploadImage(preparedFile, 'gallery')
         uploadedPaths.push(result.path)
       }
 
@@ -119,7 +188,7 @@ const Gallery = () => {
       setUploadFiles([])
       fetchEvents()
     } catch (err) {
-      toast.error(err.response?.data?.message || 'Upload failed')
+      toast.error(err.response?.data?.message || err.message || 'Upload failed')
     } finally {
       setUploading(false)
     }

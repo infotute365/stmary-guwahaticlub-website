@@ -65,8 +65,10 @@ test('persistent images and PDFs serve through stable URLs; traversal and quota 
   const context = { params: Promise.resolve({ path: image.slice('/uploads/'.length).split('/') }) }
   let response = await serveUpload(new Request(`http://localhost${image}`), context)
   assert.equal(response.status, 200)
-  assert.equal(response.headers.get('content-type'), 'image/webp')
-  assert.equal((await sharp(Buffer.from(await response.arrayBuffer())).metadata()).format, 'webp')
+  assert.equal(response.headers.get('content-type'), 'image/png')
+  const storedImage = Buffer.from(await response.arrayBuffer())
+  assert.deepEqual(storedImage, buffer)
+  assert.equal((await sharp(storedImage).metadata()).format, 'png')
   const webp = await sharp(buffer).webp().toBuffer()
   await processAndSaveImage({ buffer: webp, mimetype: 'image/webp', originalname: 'fixture.webp' })
   const pdf = Buffer.from('%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF')
