@@ -3,10 +3,12 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import { randomBytes } from 'node:crypto'
 import sharp from 'sharp'
 import { checkMutationOrigin, boundedBody, validateBody, rateLimit } from '../src/server/util/requestSecurity.js'
 import { validateStrongPassword } from '../src/server/util/validation.mjs'
 import { processAndSaveImage, uploadPDFToLocal, deleteUploadedFile } from '../src/server/util/imageProcessor.js'
+import { uploadImage } from '../src/server/controller/upload.controller.js'
 import { uploadPath, writeUpload } from '../src/server/config/localStorage.js'
 import { serveUpload } from '../src/server/util/serveUpload.js'
 import { toNextResponse, routeFor, handleApiRequest } from '../src/server/route-adapter.js'
@@ -84,6 +86,94 @@ test('persistent images and PDFs serve through stable URLs; traversal and quota 
   await assert.rejects(writeUpload('gallery/quota.webp', Buffer.alloc(20 * 1024 * 1024)), { status: 507 })
   assert.equal(await deleteUploadedFile(image), true)
   assert.equal((await serveUpload(new Request(`http://localhost${image}`), context)).status, 404)
+})
+
+test('gallery images under the API input limit are stored valid and strictly below one million bytes', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'stmary-gc-gallery-compression-'))
+  const previous = process.env.UPLOAD_DIR
+  process.env.UPLOAD_DIR = directory
+  t.after(async () => {
+    if (previous === undefined) delete process.env.UPLOAD_DIR
+    else process.env.UPLOAD_DIR = previous
+    await fs.rm(directory, { recursive: true, force: true })
+  })
+
+  const smallBuffer = await sharp({ create: { width: 40, height: 30, channels: 3, background: 'navy' } }).png().toBuffer()
+  const paddedBuffer = Buffer.concat([smallBuffer, Buffer.alloc(1000000 - smallBuffer.length)])
+  const width = 800
+  const height = 800
+  const noisyPng = await sharp(randomBytes(width * height * 3), { raw: { width, height, channels: 3 } }).png().toBuffer()
+  const transparentPixels = randomBytes(width * height * 4)
+  for (let offset = 3; offset < transparentPixels.length; offset += 4) {
+    transparentPixels[offset] = (offset / 4) % 2 ? 0 : 255
+  }
+  const transparentPng = await sharp(transparentPixels, { raw: { width, height, channels: 4 } }).png().toBuffer()
+  assert.ok(noisyPng.length > 1000000 && noisyPng.length <= 5 * 1024 * 1024)
+  assert.ok(transparentPng.length > 1000000 && transparentPng.length <= 5 * 1024 * 1024)
+
+  const inputs = [
+    { name: 'small.png', mimetype: 'image/png', buffer: smallBuffer, expectedFormat: 'png', preserved: true },
+    { name: 'at-limit.png', mimetype: 'image/png', buffer: paddedBuffer, expectedFormat: 'webp' },
+    { name: 'large.png', mimetype: 'image/png', buffer: noisyPng, expectedFormat: 'webp' },
+    { name: 'transparent.png', mimetype: 'image/png', buffer: transparentPng, expectedFormat: 'webp', transparent: true }
+  ]
+  const outputs = []
+  for (const input of inputs) {
+    const url = await processAndSaveImage({ buffer: input.buffer, mimetype: input.mimetype, originalname: input.name }, 'gallery')
+    const response = await serveUpload(new Request(`http://localhost${url}`), {
+      params: { path: url.slice('/uploads/'.length).split('/') }
+    })
+    assert.equal(response.status, 200)
+    const saved = Buffer.from(await response.arrayBuffer())
+    const metadata = await sharp(saved).metadata()
+    assert.ok(saved.length < 1000000)
+    assert.equal(metadata.format, input.expectedFormat)
+    assert.equal(response.headers.get('content-type'), `image/${input.expectedFormat}`)
+    assert.ok(url.endsWith(`.${input.expectedFormat}`))
+    if (input.preserved) assert.deepEqual(saved, input.buffer)
+    if (input.transparent) {
+      assert.equal(metadata.hasAlpha, true)
+      const { data } = await sharp(saved).ensureAlpha().raw().toBuffer({ resolveWithObject: true })
+      assert.equal(data[3], 0)
+    }
+    outputs.push(url)
+  }
+
+  for (const [mimetype, extension, buffer] of [
+    ['image/jpeg', 'jpg', await sharp(smallBuffer).jpeg().toBuffer()],
+    ['image/webp', 'webp', await sharp(smallBuffer).webp().toBuffer()]
+  ]) {
+    const url = await processAndSaveImage({ buffer, mimetype, originalname: `small.${extension}` }, 'gallery')
+    assert.ok(url.endsWith(`.${extension}`))
+    assert.deepEqual(await fs.readFile(await uploadPath(url.slice('/uploads/'.length))), buffer)
+  }
+
+  const apiState = { status: 200, body: null }
+  const apiResponse = {
+    status(code) { apiState.status = code; return this },
+    json(body) { apiState.body = body; return this }
+  }
+  await uploadImage({
+    session: { id: 'fixture-admin' },
+    file: { buffer: noisyPng, mimetype: 'image/png', originalname: 'direct-api.png' },
+    query: { folder: 'gallery' }
+  }, apiResponse)
+  assert.equal(apiState.status, 200)
+  assert.equal(apiState.body.message, 'Image uploaded successfully')
+  const directUploadPath = await uploadPath(apiState.body.path.slice('/uploads/'.length))
+  const directUpload = await fs.readFile(directUploadPath)
+  assert.ok(directUpload.length < 1000000)
+  assert.equal((await sharp(directUpload).metadata()).format, 'webp')
+
+  const galleryDirectory = path.join(directory, 'gallery')
+  const savedBeforeCorruptUpload = (await fs.readdir(galleryDirectory)).length
+  await assert.rejects(processAndSaveImage({
+    buffer: Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1]),
+    mimetype: 'image/png',
+    originalname: 'corrupt.png'
+  }, 'gallery'), { status: 400 })
+  assert.equal((await fs.readdir(galleryDirectory)).length, savedBeforeCorruptUpload)
+  assert.equal(outputs.length, 4)
 })
 
 test('all existing write routes remain protected; refresh is POST; health does not need MongoDB', async () => {

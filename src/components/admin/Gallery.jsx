@@ -15,7 +15,7 @@ import {
   getImageUrl
 } from '../../services/api.js'
 
-const GALLERY_IMAGE_MAX_SIZE = 5 * 1024 * 1024
+const GALLERY_IMAGE_MAX_SIZE = 1000000
 const GALLERY_IMAGE_FORMATS = {
   'image/jpeg': { extension: 'jpg', mimeType: 'image/jpeg' },
   'image/png': { extension: 'png', mimeType: 'image/png' },
@@ -23,12 +23,11 @@ const GALLERY_IMAGE_FORMATS = {
 }
 
 const prepareGalleryImage = async (file) => {
-  if (file.size <= GALLERY_IMAGE_MAX_SIZE) return file
-
   const sourceFormat = GALLERY_IMAGE_FORMATS[file.type]
   if (!sourceFormat) {
-    throw new Error('Only JPEG, PNG, or WebP images can be compressed.')
+    throw new Error('Only JPEG, PNG, or WebP images are supported.')
   }
+  if (file.size < GALLERY_IMAGE_MAX_SIZE) return file
 
   let bitmap
   try {
@@ -37,9 +36,9 @@ const prepareGalleryImage = async (file) => {
 
     const canvas = document.createElement('canvas')
     let scale = 1
-    let quality = 0.9
+    let quality = 0.88
 
-    for (let attempt = 0; attempt < 10; attempt += 1) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
       const width = Math.max(1, Math.round(bitmap.width * scale))
       const height = Math.max(1, Math.round(bitmap.height * scale))
       canvas.width = width
@@ -49,17 +48,25 @@ const prepareGalleryImage = async (file) => {
       if (!context) throw new Error('Image processing is unavailable')
       context.drawImage(bitmap, 0, 0, width, height)
 
-      const blob = await new Promise((resolve, reject) => {
-        canvas.toBlob(
-          result => result ? resolve(result) : reject(new Error('Image encoding failed')),
-          sourceFormat.mimeType,
-          sourceFormat.mimeType === 'image/png' ? undefined : quality
-        )
-      })
+      let blob
+      try {
+        blob = await new Promise((resolve, reject) => {
+          canvas.toBlob(
+            result => result ? resolve(result) : reject(new Error('Image encoding failed')),
+            'image/webp',
+            quality
+          )
+        })
+      } catch {
+        if (attempt === 19) throw error
+        scale *= 0.5
+        quality = Math.max(0.35, quality - 0.05)
+        continue
+      }
       const outputFormat = Object.values(GALLERY_IMAGE_FORMATS).find(format => format.mimeType === blob.type)
       if (!outputFormat) throw new Error('Unsupported compressed image format')
 
-      if (blob.size <= GALLERY_IMAGE_MAX_SIZE) {
+      if (blob.size < GALLERY_IMAGE_MAX_SIZE) {
         const baseName = file.name.replace(/\.[^.]+$/, '') || 'image'
         return new File([blob], `${baseName}.${outputFormat.extension}`, {
           type: outputFormat.mimeType,
@@ -67,13 +74,13 @@ const prepareGalleryImage = async (file) => {
         })
       }
 
-      scale *= Math.max(0.5, Math.min(0.9, Math.sqrt(GALLERY_IMAGE_MAX_SIZE / blob.size) * 0.9))
-      quality = Math.max(0.45, quality - 0.1)
+      scale *= Math.max(0.5, Math.min(0.9, Math.sqrt((GALLERY_IMAGE_MAX_SIZE - 1) / blob.size) * 0.9))
+      quality = Math.max(0.35, quality - 0.05)
     }
 
-    throw new Error('Could not compress the image to 5 MiB or less.')
+    throw new Error('Could not compress the image below 1,000,000 bytes.')
   } catch (error) {
-    if (error?.message === 'Could not compress the image to 5 MiB or less.') throw error
+    if (error?.message === 'Could not compress the image below 1,000,000 bytes.') throw error
     throw new Error('Unable to decode or compress this image. Please use a valid JPEG, PNG, or WebP image.')
   } finally {
     bitmap?.close()
@@ -173,8 +180,8 @@ const Gallery = () => {
       const uploadedPaths = []
       for (const file of uploadFiles) {
         const preparedFile = await prepareGalleryImage(file)
-        if (preparedFile.size > GALLERY_IMAGE_MAX_SIZE) {
-          throw new Error('Image compression did not reduce the file to 5 MiB or less.')
+        if (preparedFile.size >= GALLERY_IMAGE_MAX_SIZE) {
+          throw new Error('Image compression did not reduce the file below 1,000,000 bytes.')
         }
         const result = await uploadImage(preparedFile, 'gallery')
         uploadedPaths.push(result.path)
@@ -463,12 +470,12 @@ const Gallery = () => {
                 </label>
                 <input
                   type="file"
-                  accept="image/*"
+                  accept="image/jpeg,image/png,image/webp"
                   multiple
                   onChange={(e) => setUploadFiles(Array.from(e.target.files))}
                   className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-maroon-500 file:mr-4 file:py-2 file:px-4 file:border-0 file:text-sm file:font-medium file:bg-maroon-50 file:text-maroon-700 hover:file:bg-maroon-100"
                 />
-                <p className="text-xs text-gray-400 mt-1">360x360px recommended, will be resized automatically</p>
+                <p className="text-xs text-gray-400 mt-1">Images are automatically compressed for upload</p>
                 <p className="text-xs text-gray-400 mt-1">{uploadFiles.length} file(s) selected</p>
               </div>
 
